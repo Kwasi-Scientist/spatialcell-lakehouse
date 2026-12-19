@@ -48,6 +48,7 @@ def validate_silver_tables(
     filenames: Mapping[str, str] | None = None,
 ) -> SilverValidationReport:
     """Read back Silver Parquet tables with DuckDB and check contract invariants."""
+    # Lazy import keeps module import lightweight and side-effect free.
     import duckdb
 
     base_dir = Path(silver_dir)
@@ -55,6 +56,7 @@ def validate_silver_tables(
     if filenames is not None:
         names.update(filenames)
 
+    # Confirm all five contracted Parquet files exist before opening DuckDB.
     paths = {key: base_dir / filename for key, filename in names.items()}
     missing = [str(path) for path in paths.values() if not path.is_file()]
     if missing:
@@ -69,8 +71,10 @@ def validate_silver_tables(
     audit_p = _sql_path(paths["marker_audit"])
 
     checks: list[CheckResult] = []
+    # Use an in-memory DuckDB connection so validation leaves zero temp DB artifacts.
     con = duckdb.connect(database=":memory:")
     try:
+        # 1. Read-back row counts from the serialized Parquet files themselves.
         obs_count = _scalar(con, f"SELECT COUNT(*) FROM read_parquet('{obs_p}')")
         var_count = _scalar(con, f"SELECT COUNT(*) FROM read_parquet('{var_p}')")
         spatial_count = _scalar(con, f"SELECT COUNT(*) FROM read_parquet('{spatial_p}')")
@@ -122,7 +126,7 @@ def validate_silver_tables(
             )
         )
 
-        # Primary-key uniqueness checks
+        # 2. Primary-key and composite-key uniqueness checks (COUNT - COUNT(DISTINCT)).
         dup_obs = _scalar(
             con,
             f"SELECT COUNT(*) - COUNT(DISTINCT {observation_id_column}) "
@@ -181,7 +185,7 @@ def validate_silver_tables(
             )
         )
 
-        # Null checks
+        # 3. Null, NaN, zero-value, and coordinate-finiteness checks.
         null_expr = _scalar(
             con,
             f"""
@@ -231,7 +235,7 @@ def validate_silver_tables(
             )
         )
 
-        # Orphan-key checks
+        # 4. Referential-integrity checks: zero orphan foreign keys via LEFT JOIN ... IS NULL.
         orphan_spatial = _scalar(
             con,
             f"""

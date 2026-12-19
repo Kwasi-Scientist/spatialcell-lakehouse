@@ -44,6 +44,7 @@ def build_obs_table(
     ``adata.obs``, its values must be unique and non-null; otherwise the column
     is materialized from ``adata.obs_names``.
     """
+    # Copy obs so downstream dtype coercion never mutates the caller's AnnData.
     _validate_adata_alignment(adata)
     obs_df = adata.obs.copy(deep=True)
     obs_names = pd.Series(
@@ -52,6 +53,8 @@ def build_obs_table(
         dtype="string",
     )
 
+    # Prefer an explicit composite key column (e.g., "{sample_id}:{raw_barcode}")
+    # when provided; otherwise materialize spot_id from obs_names.
     if observation_id_column in obs_df.columns:
         existing_ids = obs_df[observation_id_column].astype("string")
         if existing_ids.isna().any():
@@ -100,6 +103,8 @@ def build_var_table(
     if not var_df[ensembl_id_column].is_unique:
         raise ValueError(f"Identifier column '{ensembl_id_column}' must be unique")
 
+    # Count non-null gene symbols to detect many-to-one symbol collisions
+    # without collapsing or discarding duplicate source features.
     symbol_counts = var_df[cleaned_symbol_column].dropna().value_counts()
     duplicated_symbols = set(symbol_counts[symbol_counts > 1].index.astype(str))
 
@@ -111,6 +116,7 @@ def build_var_table(
         .isin(duplicated_symbols)
     ) & ~is_missing
 
+    # Assign explicit mapping provenance per feature row.
     status = np.where(
         is_missing,
         "missing_fallback",
@@ -146,6 +152,8 @@ def build_spatial_coordinates_table(
             f"Spatial coordinates key '{spatial_key}' is missing from adata.obsm"
         )
 
+    # Convert to float64 and keep only the first two columns (x, y) while verifying
+    # no NaN/Inf coordinates can enter the Silver spatial table.
     coords = np.asarray(adata.obsm[spatial_key], dtype=np.float64)
     if coords.ndim != 2 or coords.shape[0] != adata.n_obs or coords.shape[1] < 2:
         raise ValueError(
@@ -201,6 +209,8 @@ def build_marker_expression_long_table(
             f"Symbol column '{cleaned_symbol_column}' missing from marker_adata.var"
         )
 
+    # Use COO coordinate format directly so the matrix is never densified.
+    # Filter explicit stored zeros (data != 0) to preserve the nonzero-only contract.
     coo = marker_adata.X.tocoo()
     nonzero_mask = coo.data != 0
     rows = coo.row[nonzero_mask]
@@ -210,6 +220,7 @@ def build_marker_expression_long_table(
     if np.isnan(values).any():
         raise ValueError("marker_adata.X contains NaN expression values")
 
+    # Gather spot/gene identifier arrays once, then index them by COO row/col vectors.
     spot_ids = np.asarray(
         _extract_observation_ids(marker_adata, observation_id_column),
         dtype=object,
@@ -261,6 +272,8 @@ def build_marker_audit_table(
             f"Symbol column '{cleaned_symbol_column}' missing from annotated_adata.var"
         )
 
+    # Build a reverse index from cleaned gene_symbol -> all matching (ensembl_id, var_name)
+    # pairs so duplicated symbols are explicitly audited instead of silently taking row 0.
     matches_by_symbol: dict[str, list[tuple[str, str]]] = {}
     for var_name, ensembl_id, symbol in zip(
         annotated_adata.var_names,
@@ -281,6 +294,8 @@ def build_marker_audit_table(
     if include_specific:
         panels.append(("specific", specific_marker_genes))
 
+    # Walk every requested (panel_type, group_name, marker) entry without deduplicating
+    # across groups, preserving many-to-many lineage membership for downstream scoring.
     for panel_type, panel in panels:
         for group_name, markers in panel.items():
             for marker in markers:
@@ -382,6 +397,7 @@ def write_silver_tables(
         cleaned_symbol_column=cleaned_symbol_column,
     )
 
+    # Persist all five normalized Silver tables using Snappy compression.
     tables = {
         "observations": obs_df,
         "variables": var_df,
@@ -395,6 +411,7 @@ def write_silver_tables(
         df.to_parquet(target, index=False, compression=compression)
         written_paths[key] = target
 
+    # Emit a compact, machine-readable audit sidecar for traceability and run diffing.
     audit_payload: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dimensions": {

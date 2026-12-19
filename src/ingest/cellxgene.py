@@ -67,9 +67,11 @@ def compute_sha256(
 ) -> str:
     """Compute a SHA-256 hex digest using bounded-memory streaming reads."""
     path = Path(file_path)
+    # Fail loudly on invalid buffer sizes before opening the file handle.
     if chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
     digest = hashlib.sha256()
+    # Stream in fixed-size chunks so multi-GB H5AD files never blow up RAM.
     with path.open("rb") as handle:
         while True:
             chunk = handle.read(chunk_size)
@@ -92,12 +94,15 @@ def validate_dataset_metadata(
     Raises ``ValueError`` on any mismatch so the pipeline never silently
     substitutes a different dataset.
     """
+    # Enforce exact dataset ID match first to prevent silent substitution.
     if metadata.dataset_id != expected_dataset_id:
         raise ValueError(
             f"Dataset ID mismatch: expected {expected_dataset_id!r}, "
             f"got {metadata.dataset_id!r}"
         )
 
+    # Check optional biological metadata expectations using case-insensitive substrings
+    # (e.g., "Visium" matches "10x 3' Visium Spatial Gene Expression").
     checks = (
         ("organism", expected_organism, metadata.organism),
         ("tissue", expected_tissue, metadata.tissue),
@@ -142,6 +147,8 @@ def write_bronze_manifest(manifest: BronzeManifest, manifest_path: str | Path) -
     """Atomically serialize a :class:`BronzeManifest` as JSON."""
     target = Path(manifest_path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a sibling temp file first, then atomically replace so readers
+    # never observe a half-written manifest JSON on crash or interrupt.
     tmp_path = target.with_name(f".{target.name}.tmp")
     try:
         tmp_path.write_text(
@@ -150,6 +157,7 @@ def write_bronze_manifest(manifest: BronzeManifest, manifest_path: str | Path) -
         )
         os.replace(tmp_path, target)
     except Exception:
+        # Clean up the partial temp file before propagating the failure.
         if tmp_path.exists():
             tmp_path.unlink()
         raise
@@ -165,6 +173,7 @@ def verify_existing_bronze_file(
     expected_sha256: str | None = None,
 ) -> tuple[bool, str]:
     """Check whether an existing Bronze H5AD matches recorded integrity metadata."""
+    # Step 1: Reject empty or missing Bronze files early.
     path = Path(target_path)
     if not path.is_file():
         return False, "file_missing"
@@ -173,6 +182,7 @@ def verify_existing_bronze_file(
     if actual_bytes <= 0:
         return False, "file_empty"
 
+    # Step 2: Load sibling manifest values as default integrity targets when present.
     resolved_manifest = (
         Path(manifest_path) if manifest_path is not None else manifest_path_for(path)
     )
@@ -187,9 +197,11 @@ def verify_existing_bronze_file(
             manifest.sha256 if expected_sha256 is None else expected_sha256
         )
 
+    # Step 3: Check exact byte count before paying the I/O cost of SHA-256 hashing.
     if expected_bytes is not None and actual_bytes != expected_bytes:
         return False, f"byte_count_mismatch:{actual_bytes}!={expected_bytes}"
 
+    # Step 4: Verify cryptographic digest when available; fall back to bytes only if no digest exists.
     if expected_sha256 is not None:
         actual_sha = compute_sha256(path)
         if actual_sha.lower() != expected_sha256.strip().lower():
@@ -229,6 +241,8 @@ def download_h5ad_atomic(
     target = Path(target_path).resolve()
     manifest_file = manifest_path_for(target)
 
+    # Fast path: reuse an existing Bronze file only if it passes integrity checks.
+    # Refuse to silently overwrite an unverified file to protect immutable raw data.
     if target.exists() and not force:
         ok, reason = verify_existing_bronze_file(
             target,
@@ -264,15 +278,19 @@ def download_h5ad_atomic(
             "refusing to overwrite raw data silently. Pass force=True to replace."
         )
 
+    # Download path: write into a sibling .part file so interrupted transfers never
+    # masquerade as valid Bronze H5AD files at the final path.
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.part")
     download_fn = downloader if downloader is not None else _default_cellxgene_downloader
 
     try:
+        # Remove any stale partial download from a previous failed attempt.
         if tmp_path.exists():
             tmp_path.unlink()
         download_fn(dataset_id, tmp_path)
 
+        # Verify file exists, is non-empty, and matches expected byte count before hashing.
         if not tmp_path.is_file():
             raise RuntimeError(
                 f"Downloader did not create expected temporary file: {tmp_path}"
@@ -286,6 +304,7 @@ def download_h5ad_atomic(
                 f"got {byte_count}"
             )
 
+        # Compute streaming SHA-256 and validate before promoting into Bronze.
         sha256_hex = compute_sha256(tmp_path)
         if (
             expected_sha256 is not None
@@ -296,8 +315,10 @@ def download_h5ad_atomic(
                 f"got {sha256_hex}"
             )
 
+        # Atomic rename into final Bronze location.
         os.replace(tmp_path, target)
     except Exception:
+        # Always clean up the temporary .part file on any failure.
         if tmp_path.exists():
             tmp_path.unlink()
         raise

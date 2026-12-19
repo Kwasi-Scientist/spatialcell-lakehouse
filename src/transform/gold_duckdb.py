@@ -42,8 +42,10 @@ def build_gold_tables_duckdb(
     Raises ``ValueError`` for invalid scoring parameters and
     ``FileNotFoundError`` if required Silver inputs are missing.
     """
+    # Lazy import keeps module import side-effect free.
     import duckdb
 
+    # Validate scoring parameters upfront before reading any Parquet files.
     if score_transform not in {"source_scale_mean", "log1p_mean"}:
         raise ValueError(
             "score_transform must be 'source_scale_mean' or 'log1p_mean', "
@@ -64,6 +66,7 @@ def build_gold_tables_duckdb(
     if gold_filenames is not None:
         g_names.update(gold_filenames)
 
+    # Fail loudly if any Silver input table is missing.
     s_paths = {k: s_dir / v for k, v in s_names.items()}
     missing = [str(p) for p in s_paths.values() if not p.is_file()]
     if missing:
@@ -81,6 +84,7 @@ def build_gold_tables_duckdb(
     out_scores = g_dir / g_names["compartment_scores"]
     out_metrics = g_dir / g_names["pipeline_metrics"]
 
+    # Pre-build SQL fragments for the declared transform and ambiguous-marker policy.
     expr_transform_sql = (
         "ln(1.0 + GREATEST(spot_marker_expr, 0.0))"
         if score_transform == "log1p_mean"
@@ -93,9 +97,14 @@ def build_gold_tables_duckdb(
     )
     generated_at = datetime.now(timezone.utc).isoformat()
 
+    # Use an in-memory DuckDB engine; write each Gold Parquet directly via COPY ... TO.
     con = duckdb.connect(database=":memory:")
     try:
-        # 1. Per-sample marker expression summary (implicit zeros retained in denominator).
+        # 1. Per-sample marker expression summary.
+        # - `samples` counts all eligible spots per sample (including implicit zeros).
+        # - `spot_marker` collapses multi-feature ambiguous symbols per (spot, symbol)
+        #   so a spot expressing two Ensembl rows for one symbol is counted once.
+        # - Unmatched markers return NULL metrics with availability_status='unavailable'.
         con.execute(
             f"""
             COPY (
@@ -173,7 +182,10 @@ def build_gold_tables_duckdb(
             """
         )
 
-        # 2. Spot-level compartment enrichment scores (with explicit coverage gate).
+        # 2. Spot-level compartment enrichment scores.
+        # - Scores are mean transformed expression over measured markers in each group.
+        # - Zero-only spots remain in the output with compartment_score = 0.0 when scored.
+        # - Groups below min_coverage_threshold receive is_scored = FALSE and NULL score.
         con.execute(
             f"""
             COPY (
@@ -249,7 +261,7 @@ def build_gold_tables_duckdb(
             """
         )
 
-        # 3. Single-row pipeline run metrics.
+        # 3. Single-row pipeline run audit table referencing the generated Gold row counts.
         con.execute(
             f"""
             COPY (
