@@ -67,6 +67,18 @@ def build_obs_table(
             )
         obs_df[observation_id_column] = existing_ids
     else:
+        # Enforce uniqueness on obs_names fallback too so repeated raw Visium barcodes
+        # across tissue sections fail immediately rather than corrupting Silver joins.
+        if obs_names.isna().any() or (obs_names.str.strip() == "").any():
+            raise ValueError(
+                "adata.obs_names contains null or empty observation identifiers"
+            )
+        if not obs_names.is_unique:
+            raise ValueError(
+                "adata.obs_names must be unique when observation_id_column "
+                f"'{observation_id_column}' is not pre-populated; construct a "
+                "composite spot_id (e.g., '{sample_id}:{raw_barcode}') first"
+            )
         obs_df.insert(0, observation_id_column, obs_names)
 
     return obs_df.reset_index(drop=True)

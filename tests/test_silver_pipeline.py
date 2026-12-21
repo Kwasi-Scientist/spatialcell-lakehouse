@@ -16,6 +16,7 @@ from src.extract.marker_matrix import extract_marker_matrix
 from src.extract.silver_writer import (
     build_marker_audit_table,
     build_marker_expression_long_table,
+    build_obs_table,
     build_spatial_coordinates_table,
     build_var_table,
     write_silver_tables,
@@ -229,3 +230,17 @@ def test_spatial_coordinates_reject_non_finite_values(
 
     with pytest.raises(ValueError, match="non-finite"):
         build_spatial_coordinates_table(broken)
+
+
+def test_build_obs_table_rejects_duplicate_obs_names_without_composite_key() -> None:
+    # Simulate two Visium sections sharing raw 10x barcode 'AAACAAGT-1' without spot_id.
+    obs = pd.DataFrame(
+        {"sample_id": ["S1", "S2"]},
+        index=["AAACAAGT-1", "AAACAAGT-1"],
+    )
+    var = pd.DataFrame({"feature_name": ["ALB"]}, index=["ENSG_ALB"])
+    with pytest.warns(UserWarning, match="Observation names are not unique"):
+        adata = AnnData(X=sparse.csr_matrix([[1.0], [2.0]]), obs=obs, var=var)
+
+    with pytest.raises(ValueError, match="adata.obs_names must be unique"):
+        build_obs_table(adata)
