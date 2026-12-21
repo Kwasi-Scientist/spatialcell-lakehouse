@@ -13,6 +13,7 @@ dataset:
 
   # Replace this value with the selected CELLxGENE dataset identifier.
   cellxgene_dataset_id: "a0805e92-3d1f-4866-af5c-5b903c6d910b"
+  cellxgene_collection_id: "0c8a364b-97b5-4cc8-a593-23c38c6f0ac5"
 
   # Filename of the downloaded H5AD file inside data/bronze/.
   h5ad_filename: liver_visium_a0805e92.h5ad
