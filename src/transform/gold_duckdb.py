@@ -34,6 +34,7 @@ def build_gold_tables_duckdb(
     score_transform: str = "source_scale_mean",
     min_coverage_threshold: float = 0.5,
     include_ambiguous_in_scores: bool = False,
+    filter_in_tissue: bool = True,
     silver_filenames: Mapping[str, str] | None = None,
     gold_filenames: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
@@ -100,7 +101,22 @@ def build_gold_tables_duckdb(
     # Use an in-memory DuckDB engine; write each Gold Parquet directly via COPY ... TO.
     con = duckdb.connect(database=":memory:")
     try:
+        # Detect whether obs.parquet includes a Visium `in_tissue` flag so off-tissue
+        # bare-slide grid spots (in_tissue == 0) can be excluded from Gold denominators
+        # without modifying the complete Silver obs/spatial tables.
+        obs_columns = {
+            str(row[0])
+            for row in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{obs_p}')"
+            ).fetchall()
+        }
+        apply_in_tissue = bool(filter_in_tissue and "in_tissue" in obs_columns)
+        eligible_where_sql = (
+            "WHERE CAST(in_tissue AS INTEGER) = 1" if apply_in_tissue else ""
+        )
+
         # 1. Per-sample marker expression summary.
+        # - `eligible_obs` restricts to in-tissue spots when `in_tissue` is present.
         # - `samples` counts all eligible spots per sample (including implicit zeros).
         # - `spot_marker` collapses multi-feature ambiguous symbols per (spot, symbol)
         #   so a spot expressing two Ensembl rows for one symbol is counted once.
@@ -108,11 +124,15 @@ def build_gold_tables_duckdb(
         con.execute(
             f"""
             COPY (
-              WITH samples AS (
+              WITH eligible_obs AS (
+                SELECT * FROM read_parquet('{obs_p}')
+                {eligible_where_sql}
+              ),
+              samples AS (
                 SELECT
                   {sample_id_column} AS sample_id,
                   COUNT(DISTINCT {observation_id_column}) AS n_eligible_spots
-                FROM read_parquet('{obs_p}')
+                FROM eligible_obs
                 GROUP BY {sample_id_column}
               ),
               requested AS (
@@ -130,7 +150,7 @@ def build_gold_tables_duckdb(
                   e.gene_symbol AS requested_marker,
                   SUM(e.expression) AS spot_marker_expr
                 FROM read_parquet('{expr_p}') e
-                INNER JOIN read_parquet('{obs_p}') o
+                INNER JOIN eligible_obs o
                   ON e.{observation_id_column} = o.{observation_id_column}
                 GROUP BY o.{sample_id_column}, e.{observation_id_column}, e.gene_symbol
               ),
@@ -189,7 +209,11 @@ def build_gold_tables_duckdb(
         con.execute(
             f"""
             COPY (
-              WITH group_markers AS (
+              WITH eligible_obs AS (
+                SELECT * FROM read_parquet('{obs_p}')
+                {eligible_where_sql}
+              ),
+              group_markers AS (
                 SELECT
                   panel_type,
                   group_name,
@@ -221,7 +245,7 @@ def build_gold_tables_duckdb(
                   eg.panel_type,
                   eg.group_name,
                   SUM(COALESCE({expr_transform_sql}, 0.0)) AS group_expr_sum
-                FROM read_parquet('{obs_p}') o
+                FROM eligible_obs o
                 CROSS JOIN eligible_group_markers eg
                 LEFT JOIN spot_marker sm
                   ON o.{observation_id_column} = sm.spot_id
@@ -250,7 +274,7 @@ def build_gold_tables_duckdb(
                 '{score_transform}' AS score_transform,
                 'n_measured_markers_in_group' AS score_denominator,
                 '{expression_scale_status}' AS expression_scale_status
-              FROM read_parquet('{obs_p}') o
+              FROM eligible_obs o
               CROSS JOIN group_markers gm
               LEFT JOIN spot_group_sum sg
                 ON o.{observation_id_column} = sg.spot_id
@@ -261,11 +285,15 @@ def build_gold_tables_duckdb(
             """
         )
 
-        # 3. Single-row pipeline run audit table referencing the generated Gold row counts.
+        # 3. Single-row pipeline run audit table referencing both total Silver obs and eligible tissue spots.
         con.execute(
             f"""
             COPY (
-              WITH marker_counts AS (
+              WITH eligible_obs AS (
+                SELECT * FROM read_parquet('{obs_p}')
+                {eligible_where_sql}
+              ),
+              marker_counts AS (
                 SELECT
                   requested_marker,
                   MAX(match_status) AS match_status
@@ -277,8 +305,10 @@ def build_gold_tables_duckdb(
                 '{generated_at}' AS generated_at_utc,
                 '{source_mode}' AS source_mode,
                 '{expression_scale_status}' AS expression_scale_status,
-                (SELECT COUNT(DISTINCT {sample_id_column}) FROM read_parquet('{obs_p}')) AS n_samples,
+                (SELECT COUNT(DISTINCT {sample_id_column}) FROM eligible_obs) AS n_samples,
                 (SELECT COUNT(*) FROM read_parquet('{obs_p}')) AS n_obs,
+                (SELECT COUNT(*) FROM eligible_obs) AS n_eligible_spots,
+                {str(apply_in_tissue).upper()} AS in_tissue_filter_applied,
                 (SELECT COUNT(*) FROM read_parquet('{var_p}')) AS n_vars,
                 (SELECT COUNT(*) FROM read_parquet('{expr_p}')) AS n_nonzero_marker_entries,
                 (SELECT COUNT(*) FROM marker_counts) AS n_requested_markers_unique,
